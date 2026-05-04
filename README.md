@@ -57,7 +57,7 @@ Each processed upload gets:
 
 3. Run the server:
    ```bash
-   uvicorn main:app --reload
+   fastapi dev
    ```
 
 ## Environment variables
