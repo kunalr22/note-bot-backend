@@ -8,7 +8,7 @@ from lib.r2 import download_file, delete_file
 from processing.ffmpeg import extract_audio, extract_keyframes
 from processing.transcription import transcribe
 from processing.vision import extract_visual_content
-from processing.notes import generate_notes
+from processing.notes import generate_chapter_notes, generate_notes
 
 POLL_INTERVAL = 5  # seconds
 
@@ -39,6 +39,9 @@ async def claim_next_job() -> dict | None:
 
     return job
 
+def get_chapter_text(words: list[dict], start_ms: int, end_ms: int) -> str:
+    return " ".join(w["text"] for w in words if start_ms <= w["start"] <= end_ms)
+
 async def run_job(job: dict):
     upload_id = job["id"]
     tmp_dir = tempfile.mkdtemp()
@@ -62,24 +65,53 @@ async def run_job(job: dict):
         print(f"[worker] transcribing...")
         transcript_result = transcribe(audio_file)
         transcript_text = transcript_result["text"]
+        chapters = transcript_result["chapters"]
+        words = transcript_result["words"]
 
-        visual_content = None
-        if is_video:
-            frames_dir = os.path.join(tmp_dir, "frames")
-            print(f"[worker] extracting keyframes...")
-            frame_paths = extract_keyframes(raw_file, frames_dir)
-            print(f"[worker] found {len(frame_paths)} keyframes, analyzing...")
-            visual_content = extract_visual_content(frame_paths) if frame_paths else None
+        if chapters:
+            chapter_results = []
+            for i, chapter in enumerate(chapters):
+                print(f"[worker] processing chapter {i + 1}/{len(chapters)}: {chapter['headline']}")
 
-        print(f"[worker] generating notes...")
-        notes = generate_notes(transcript_text, visual_content)
+                chapter_transcript = get_chapter_text(words, chapter["start_ms"], chapter["end_ms"])
+
+                chapter_visual = None
+                if is_video:
+                    chapter_frames_dir = os.path.join(tmp_dir, f"frames_ch{i}")
+                    chapter_frame_paths = extract_keyframes(
+                        raw_file, chapter_frames_dir,
+                        start_ms=chapter["start_ms"],
+                        end_ms=chapter["end_ms"],
+                    )
+                    if chapter_frame_paths:
+                        print(f"[worker] analyzing {len(chapter_frame_paths)} frames for chapter {i + 1}...")
+                        chapter_visual = extract_visual_content(chapter_frame_paths)
+
+                chapter_results.append(generate_chapter_notes(
+                    headline=chapter["headline"],
+                    transcript=chapter_transcript,
+                    visual_content=chapter_visual,
+                ))
+
+            notes = {
+                "notes": "\n\n".join(r["notes"] for r in chapter_results),
+                "flashcards": [card for r in chapter_results for card in r["flashcards"]],
+            }
+        else:
+            print(f"[worker] no chapters detected, generating notes from full transcript...")
+            visual_content = None
+            if is_video:
+                frames_dir = os.path.join(tmp_dir, "frames")
+                frame_paths = extract_keyframes(raw_file, frames_dir)
+                if frame_paths:
+                    print(f"[worker] analyzing {len(frame_paths)} frames...")
+                    visual_content = extract_visual_content(frame_paths)
+            notes = generate_notes(transcript_text, visual_content)
 
         supabase.table("uploads").update({
             "status": "done",
             "transcript": transcript_text,
             "notes": notes["notes"],
-            "summary": notes["summary"],
-            "key_terms": notes["key_terms"],
             "flashcards": notes["flashcards"],
         }).eq("id", upload_id).execute()
 
